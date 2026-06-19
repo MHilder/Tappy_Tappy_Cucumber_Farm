@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Cucumber Greenhouse</title>
+<style>
+  :root{
+    --glass:#cfe8e0;
+    --frame:#3f6d5e;
+    --soil:#6b4a2f;
+    --soil2:#7d5839;
+    --leaf:#2e8b4f;
+    --leaf-d:#1f6a3a;
+    --cuke:#4caf50;
+    --cuke-ripe:#5cb85c;
+    --over:#c9c14a;
+    --ink:#22332c;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+  html,body{margin:0;height:100%;background:#1b2b25;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;overflow:hidden;}
+  #wrap{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;}
+  #hud{
+    position:absolute;top:0;left:0;right:0;z-index:5;
+    display:flex;justify-content:space-between;align-items:center;
+    padding:10px 14px;color:#eafaf2;font-weight:700;
+    text-shadow:0 1px 2px rgba(0,0,0,.4);pointer-events:none;
+    font-size:clamp(14px,4vw,20px);
+  }
+  #hud .pill{background:rgba(31,54,45,.7);padding:6px 12px;border-radius:999px;backdrop-filter:blur(4px);}
+  canvas{display:block;touch-action:none;border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.5);}
+  #overlay{
+    position:absolute;inset:0;z-index:10;display:flex;flex-direction:column;
+    align-items:center;justify-content:center;text-align:center;color:#eafaf2;
+    background:rgba(15,28,23,.78);backdrop-filter:blur(3px);padding:24px;
+  }
+  #overlay h1{font-size:clamp(26px,8vw,44px);margin:0 0 6px;letter-spacing:.5px;}
+  #overlay p{margin:4px 0;opacity:.9;max-width:340px;line-height:1.5;font-size:clamp(14px,4vw,17px);}
+  #overlay .big{font-size:clamp(20px,6vw,30px);margin:14px 0 4px;font-weight:800;}
+  button{
+    margin-top:18px;padding:14px 30px;font-size:18px;font-weight:800;border:none;
+    border-radius:999px;background:#5cb85c;color:#0f2018;cursor:pointer;
+    box-shadow:0 6px 0 #3d8b3d;transition:transform .05s, box-shadow .05s;
+  }
+  button:active{transform:translateY(4px);box-shadow:0 2px 0 #3d8b3d;}
+  .hint{margin-top:14px;font-size:13px;opacity:.7;}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div class="pill">🥒 <span id="score">0</span></div>
+    <div class="pill">⏱ <span id="time">60</span>s</div>
+  </div>
+  <canvas id="game"></canvas>
+  <div id="overlay">
+    <h1>🥒 Cucumber Greenhouse</h1>
+    <p>Pick the ripe green cucumbers before they over-ripen and drop!</p>
+    <p class="hint">Tap / click a cucumber to send your picker to it.<br>Or use arrow keys / WASD + space.</p>
+    <button id="startBtn">Start Picking</button>
+  </div>
+</div>
+<script>
+// --- roundRect polyfill (older mobile Safari / in-app webviews lack it) ---
+if (!CanvasRenderingContext2D.prototype.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function(x, y, w, h, r) {
+    if (typeof r === 'number') r = {tl:r, tr:r, br:r, bl:r};
+    else if (Array.isArray(r)) {
+      const a = r;
+      r = {tl:a[0], tr:a[1]??a[0], br:a[2]??a[0], bl:a[3]??(a[1]??a[0])};
+    } else r = {tl:0, tr:0, br:0, bl:0};
+    const clamp = v => Math.min(v, Math.abs(w)/2, Math.abs(h)/2);
+    const tl=clamp(r.tl), tr=clamp(r.tr), br=clamp(r.br), bl=clamp(r.bl);
+    this.moveTo(x+tl, y);
+    this.lineTo(x+w-tr, y);
+    this.arcTo(x+w, y, x+w, y+tr, tr);
+    this.lineTo(x+w, y+h-br);
+    this.arcTo(x+w, y+h, x+w-br, y+h, br);
+    this.lineTo(x+bl, y+h);
+    this.arcTo(x, y+h, x, y+h-bl, bl);
+    this.lineTo(x, y+tl);
+    this.arcTo(x, y, x+tl, y, tl);
+    return this;
+  };
+}
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const scoreEl = document.getElementById('score');
+const timeEl = document.getElementById('time');
+const overlay = document.getElementById('overlay');
+const startBtn = document.getElementById('startBtn');
+
+let W, H, DPR;
+function resize(){
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  const maxW = Math.min(window.innerWidth, 560);
+  const maxH = Math.min(window.innerHeight, 760);
+  W = maxW; H = maxH;
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  layoutRows();
+}
+window.addEventListener('resize', resize);
+
+// ---- Game state ----
+let rows = [];           // y positions of vine rows
+let cukes = [];          // cucumbers
+let player = { x:0, y:0, tx:0, ty:0, facing:1, basket:0, picking:0 };
+let score = 0, timeLeft = 60, running = false, last = 0, spawnT = 0;
+const keys = {};
+
+function layoutRows(){
+  const top = H*0.16, bottom = H*0.92;
+  const n = 4;
+  rows = [];
+  for(let i=0;i<n;i++){
+    rows.push(top + (bottom-top) * (i+0.5)/n);
+  }
+}
+
+function reset(){
+  layoutRows();
+  cukes = [];
+  score = 0; timeLeft = 60; spawnT = 0;
+  player.x = W/2; player.y = H*0.6; player.tx = player.x; player.ty = player.y;
+  player.basket = 0; player.facing = 1; player.picking = 0;
+  scoreEl.textContent = '0';
+  timeEl.textContent = '60';
+  // seed a few
+  for(let i=0;i<5;i++) spawnCuke(Math.random());
+}
+
+function spawnCuke(initRipe=0){
+  const row = rows[Math.floor(Math.random()*rows.length)];
+  const x = 40 + Math.random()*(W-80);
+  cukes.push({
+    x, y: row - 30, vineY: row,
+    ripe: initRipe,            // 0..1 grows, 1 = ripe, >1 over-ripe
+    state:'growing',           // growing | ripe | over | falling
+    fallV:0, alpha:1, pop:0
+  });
+}
+
+// ---- Input ----
+function pointFromEvent(e){
+  const r = canvas.getBoundingClientRect();
+  const cx = (e.touches? e.touches[0].clientX : e.clientX) - r.left;
+  const cy = (e.touches? e.touches[0].clientY : e.clientY) - r.top;
+  return {x:cx, y:cy};
+}
+function handlePoint(e){
+  if(!running) return;
+  e.preventDefault();
+  const p = pointFromEvent(e);
+  // find nearest ripe-ish cucumber to the tap
+  let best=null, bd=1e9;
+  for(const c of cukes){
+    if(c.state==='falling') continue;
+    const d = Math.hypot(c.x-p.x, c.y-p.y);
+    if(d<60 && d<bd){ bd=d; best=c; }
+  }
+  if(best){ player.tx = best.x; player.ty = best.y+24; }
+  else { player.tx = p.x; player.ty = Math.max(rows[0], Math.min(H*0.92, p.y)); }
+}
+canvas.addEventListener('mousedown', handlePoint);
+canvas.addEventListener('touchstart', handlePoint, {passive:false});
+window.addEventListener('keydown', e=>{ keys[e.key.toLowerCase()] = true; });
+window.addEventListener('keyup',   e=>{ keys[e.key.toLowerCase()] = false; });
+
+// ---- Update ----
+function update(dt){
+  // keyboard movement
+  const sp = 220;
+  let kx=0, ky=0;
+  if(keys['arrowleft']||keys['a']) kx-=1;
+  if(keys['arrowright']||keys['d']) kx+=1;
+  if(keys['arrowup']||keys['w']) ky-=1;
+  if(keys['arrowdown']||keys['s']) ky+=1;
+  if(kx||ky){
+    const l=Math.hypot(kx,ky)||1;
+    player.x += kx/l*sp*dt;
+    player.y += ky/l*sp*dt;
+    player.tx = player.x; player.ty = player.y;
+    if(kx) player.facing = kx>0?1:-1;
+  } else {
+    // move toward target (touch)
+    const dx=player.tx-player.x, dy=player.ty-player.y;
+    const d=Math.hypot(dx,dy);
+    if(d>2){
+      const step=Math.min(d, sp*dt);
+      player.x += dx/d*step;
+      player.y += dy/d*step;
+      if(Math.abs(dx)>2) player.facing = dx>0?1:-1;
+    }
+  }
+  player.x = Math.max(24, Math.min(W-24, player.x));
+  player.y = Math.max(rows[0], Math.min(H*0.92, player.y));
+
+  if(player.picking>0) player.picking -= dt;
+
+  // spawn
+  spawnT -= dt;
+  if(spawnT<=0 && cukes.length<14){
+    spawnCuke(0);
+    spawnT = 0.6 + Math.random()*0.8;
+  }
+
+  // cucumbers
+  for(const c of cukes){
+    c.pop = Math.max(0, c.pop - dt*4);
+    if(c.state!=='falling'){
+      c.ripe += dt*0.10;             // ripening rate
+      if(c.ripe>=0.55 && c.state==='growing'){ c.state='ripe'; c.pop=1; }
+      if(c.ripe>=1.35 && c.state==='ripe'){ c.state='over'; }
+      if(c.ripe>=1.8){ c.state='falling'; c.fallV=20; }
+    } else {
+      c.fallV += 600*dt;
+      c.y += c.fallV*dt;
+      c.alpha -= dt*1.2;
+    }
+    // auto pick when player overlaps a ripe/over cucumber
+    if((c.state==='ripe'||c.state==='over')){
+      const d=Math.hypot(c.x-player.x, c.y-(player.y-10));
+      if(d<34){
+        const pts = c.state==='ripe'?2:1;
+        score += pts;
+        scoreEl.textContent = score;
+        player.basket++;
+        player.picking = 0.25;
+        c.state='falling'; c.fallV=-120; c.vx=(Math.random()-0.5)*40; c.harvested=true;
+      }
+    }
+  }
+  cukes = cukes.filter(c=> c.alpha>0 && c.y < H+60);
+
+  // timer
+  timeLeft -= dt;
+  if(timeLeft<=0){ timeLeft=0; endGame(); }
+  timeEl.textContent = Math.ceil(timeLeft);
+}
+
+// ---- Draw ----
+function rr(x,y,w,h,r){ ctx.beginPath(); ctx.roundRect(x,y,w,h,r); }
+
+function drawBackground(){
+  // glass walls
+  ctx.fillStyle = getCss('--glass');
+  ctx.fillRect(0,0,W,H);
+  // glass panes
+  ctx.strokeStyle = 'rgba(255,255,255,.5)';
+  ctx.lineWidth = 1;
+  for(let x=0;x<W;x+=46){ ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H*0.14); ctx.stroke(); }
+  // sun glow
+  const g=ctx.createRadialGradient(W*0.8,40,10,W*0.8,40,W*0.6);
+  g.addColorStop(0,'rgba(255,250,200,.55)'); g.addColorStop(1,'rgba(255,250,200,0)');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H*0.5);
+  // roof frame
+  ctx.fillStyle=getCss('--frame'); ctx.fillRect(0,0,W,8);
+  // ground
+  ctx.fillStyle=getCss('--soil'); ctx.fillRect(0,H*0.14,W,H);
+  // soil rows
+  rows.forEach((ry,i)=>{
+    ctx.fillStyle = i%2? getCss('--soil2'):getCss('--soil');
+    rr(0, ry-6, W, 44, 0); ctx.fill();
+    // vine line
+    ctx.strokeStyle=getCss('--leaf-d'); ctx.lineWidth=4;
+    ctx.beginPath(); ctx.moveTo(0,ry-30); ctx.lineTo(W,ry-30); ctx.stroke();
+    // leaves on vine
+    ctx.fillStyle=getCss('--leaf');
+    for(let x=18;x<W;x+=54){
+      leaf(x, ry-30, 1); leaf(x+26, ry-30, -1);
+    }
+  });
+}
+function leaf(x,y,dir){
+  ctx.save(); ctx.translate(x,y); ctx.rotate(dir*0.5);
+  ctx.beginPath(); ctx.ellipse(0,-8,7,11,0,0,7); ctx.fill();
+  ctx.restore();
+}
+
+function drawCuke(c){
+  ctx.save();
+  ctx.globalAlpha = c.alpha;
+  // stem to vine
+  if(c.state!=='falling'){
+    ctx.strokeStyle=getCss('--leaf-d'); ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(c.x, c.vineY-30); ctx.lineTo(c.x, c.y-12); ctx.stroke();
+  }
+  const grow = Math.min(1, c.ripe/0.55);
+  const len = 10 + 24*grow + c.pop*4;
+  const wdt = 6 + 6*grow;
+  let col = getCss('--cuke');
+  if(c.state==='ripe') col = getCss('--cuke-ripe');
+  if(c.state==='over') col = getCss('--over');
+  if(c.harvested) col = '#7ed07e';
+  ctx.translate(c.x, c.y);
+  if(c.harvested) ctx.rotate((c.fallV)*0.0008);
+  // body
+  ctx.fillStyle=col;
+  rr(-wdt, -len/2, wdt*2, len, wdt);
+  ctx.fill();
+  // highlight
+  ctx.fillStyle='rgba(255,255,255,.35)';
+  rr(-wdt+2, -len/2+3, 3, len-8, 2); ctx.fill();
+  // ripe sparkle
+  if(c.state==='ripe'){
+    ctx.fillStyle='rgba(255,255,255,.9)';
+    ctx.beginPath(); ctx.arc(wdt*0.2,-len*0.2,1.6,0,7); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawPlayer(){
+  const x=player.x, y=player.y, f=player.facing;
+  ctx.save();
+  ctx.translate(x,y);
+  ctx.scale(f,1);
+  // shadow
+  ctx.fillStyle='rgba(0,0,0,.18)';
+  ctx.beginPath(); ctx.ellipse(0,18,16,5,0,0,7); ctx.fill();
+  // basket
+  ctx.fillStyle='#a9712f';
+  rr(6,2,16,14,3); ctx.fill();
+  ctx.fillStyle='#5cb85c';
+  for(let i=0;i<Math.min(player.basket,6);i++){
+    ctx.beginPath(); ctx.arc(10+ (i%3)*5, 6+Math.floor(i/3)*5, 2.4,0,7); ctx.fill();
+  }
+  // body
+  ctx.fillStyle='#3f7cd6';
+  rr(-12,-6,20,22,6); ctx.fill();
+  // arm reaching when picking
+  ctx.strokeStyle='#f0c39a'; ctx.lineWidth=4; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(4,-2);
+  ctx.lineTo(player.picking>0? 16 : 10, player.picking>0? -16 : -4);
+  ctx.stroke();
+  // head
+  ctx.fillStyle='#f0c39a';
+  ctx.beginPath(); ctx.arc(-2,-16,9,0,7); ctx.fill();
+  // straw hat
+  ctx.fillStyle='#e3c878';
+  rr(-15,-22,26,5,2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(-2,-23,8,5,0,0,7); ctx.fill();
+  ctx.restore();
+}
+
+function getCss(v){ return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); }
+
+function frame(t){
+  if(!running) return;
+  const dt = Math.min(0.05, (t-last)/1000 || 0); last=t;
+  update(dt);
+  ctx.clearRect(0,0,W,H);
+  drawBackground();
+  // draw cukes sorted by y for depth
+  cukes.slice().sort((a,b)=>a.y-b.y).forEach(drawCuke);
+  drawPlayer();
+  requestAnimationFrame(frame);
+}
+
+function startGame(){
+  resize();
+  reset();
+  overlay.style.display='none';
+  running=true; last=0;
+  requestAnimationFrame(frame);
+}
+function endGame(){
+  running=false;
+  overlay.innerHTML = `
+    <h1>Time's up! 🧺</h1>
+    <div class="big">${score} cucumbers worth</div>
+    <p>You filled your basket nicely. Ripe greens were worth 2, over-ripe yellows only 1.</p>
+    <button id="againBtn">Pick Again</button>
+    <p class="hint">Tip: grab them while they're bright green — they drop if you wait too long.</p>`;
+  overlay.style.display='flex';
+  bindTap(document.getElementById('againBtn'), startGame);
+}
+
+function bindTap(el, fn){
+  el.addEventListener('click', fn);
+  el.addEventListener('touchend', e=>{ e.preventDefault(); fn(); }, {passive:false});
+}
+bindTap(startBtn, startGame);
+resize();
+// initial idle paint
+drawBackground();
+</script>
+</body>
+</html>
